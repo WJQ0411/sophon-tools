@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom},
     num::NonZeroUsize,
     os::unix::fs::PermissionsExt,
@@ -76,6 +76,29 @@ fn ensure_parent(path: impl AsRef<Path>) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+fn ensure_dir_writable(path: &Path) -> Result<(), SophonError> {
+    if !path.exists() {
+        return Err(SophonError::PathNotMounted(path.to_owned()));
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let probe = path.join(format!(".sophon-write-test-{}-{nonce}", std::process::id()));
+
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(source) => Err(SophonError::PathNotWritable {
+            path: path.to_owned(),
+            source,
+        }),
+    }
 }
 
 fn md5_hash_str(data: &[u8]) -> String {

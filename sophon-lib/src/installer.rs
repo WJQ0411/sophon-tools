@@ -16,8 +16,8 @@ use serde::Serialize;
 use super::{
     DEFAULT_CHUNK_RETRIES, SophonError,
     api::schemas::sophon_manifests::{DownloadInfo, SophonDownloadInfo},
-    check_file, divide_threads, ensure_parent, file_md5_hash_str, file_region_hash_md5,
-    finalize_file, md5_hash_str, prettify_bytes,
+    check_file, divide_threads, ensure_dir_writable, ensure_parent, file_md5_hash_str,
+    file_region_hash_md5, finalize_file, md5_hash_str, prettify_bytes,
     protos::{SophonManifestAssetChunk, SophonManifestAssetProperty, SophonManifestProto},
     utils::size_limited_queue::*,
 };
@@ -352,6 +352,8 @@ impl SophonInstaller {
         thread_count: usize,
         updater: UpdaterFnBox,
     ) -> Result<(), SophonError> {
+        ensure_dir_writable(output_folder)?;
+
         if self.check_free_space {
             tracing::info!("Checking free space availability");
 
@@ -967,7 +969,17 @@ impl SophonInstaller {
         let working_file = if !self.inplace {
             self.tmp_downloading_file_path(file_info)
         } else {
-            let _ = ensure_parent(&target_file_path);
+            if let Err(err) = ensure_parent(&target_file_path) {
+                tracing::error!(
+                    error = ?err,
+                    path = ?target_file_path,
+                    file = file_info.file_manifest.asset_name,
+                    "Error creating parent directory for target file"
+                );
+                (updater)(Update::DownloadingError(err.into()));
+                self.cleanup_on_fail(file_info);
+                return;
+            }
             target_file_path.clone()
         };
         // in case a chunk is repeated multiple times in a file

@@ -442,6 +442,7 @@ impl SophonPatcher {
         thread_count: usize,
         updater: UpdaterFnBox,
     ) -> Result<(), SophonError> {
+        crate::ensure_dir_writable(target_dir.as_ref())?;
         let (download_threads, patch_threads) = super::divide_threads(thread_count)?;
 
         if self.check_free_space && !self.patches_in_memory {

@@ -27,6 +27,14 @@ pub enum SophonError {
         available: u64,
     },
 
+    /// Path exists but the current user cannot write into it
+    #[error("Path is not writable: {path:?}: {source}")]
+    PathNotWritable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Failed to create or open output file
     #[error("Failed to create output file {path:?} caused by {source}", source = OptionDisplay {value: self.source(), default: "<source not specified>"})]
     OutputFileError {
