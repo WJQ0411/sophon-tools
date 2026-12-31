@@ -297,6 +297,65 @@ impl<'a> UpdateIndex<'a> {
         let mut cache = self.file_check_cache.lock().expect("thread was poisoned");
         cache.check_file(file_path, expected_size, expected_md5)
     }
+
+    /// Estimate additional free space required on the target filesystem.
+    fn required_target_space(&self, game_folder: &Path) -> u64 {
+        self.files_to_patch.values().fold(0, |total, task| {
+            let target_path = task.target_file_path(game_folder);
+            let existing_size = std::fs::metadata(target_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            total.saturating_add(task.file_manifest.asset_size.saturating_sub(existing_size))
+        })
+    }
+
+    /// Estimate peak scratch space required in the temp folder by concurrent
+    /// patch workers, plus the retained `last_file.tmp` if present.
+    fn required_patch_workspace(
+        &self,
+        game_folder: &Path,
+        patch_threads: usize,
+        last_file_suffix: Option<&str>,
+    ) -> u64 {
+        let mut last_file_size = 0u64;
+        let mut worker_workspaces = Vec::with_capacity(self.files_to_patch.len());
+
+        for task in self.files_to_patch.values() {
+            let new_file_size = task.file_manifest.asset_size;
+            let target_path = task.target_file_path(game_folder);
+            let existing_size = std::fs::metadata(target_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+
+            // Files with the expected size are normally filtered out as already
+            // patched by `update_multithreaded`.
+            if existing_size == new_file_size {
+                continue;
+            }
+
+            let workspace = if task.is_patch() {
+                new_file_size.saturating_add(task.patch_chunk.original_file_length)
+            } else {
+                new_file_size
+            };
+            worker_workspaces.push(workspace);
+
+            if let Some(suffix) = last_file_suffix {
+                if task.file_manifest.asset_name.ends_with(suffix) {
+                    last_file_size = last_file_size.max(new_file_size);
+                }
+            }
+        }
+
+        worker_workspaces.sort_unstable_by(|a, b| b.cmp(a));
+        worker_workspaces.truncate(patch_threads.max(1));
+
+        let active_workspace = worker_workspaces
+            .into_iter()
+            .fold(0u64, u64::saturating_add);
+
+        last_file_size.saturating_add(active_workspace)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -445,7 +504,7 @@ impl SophonPatcher {
         crate::ensure_dir_writable(target_dir.as_ref())?;
         let (download_threads, patch_threads) = super::divide_threads(thread_count)?;
 
-        if self.check_free_space && !self.patches_in_memory {
+        if self.check_free_space {
             tracing::info!("Checking free space availability");
             (updater)(Update::CheckingFreeSpace(self.temp_folder.clone()));
 
@@ -458,6 +517,9 @@ impl SophonPatcher {
                 }
             }
 
+            let update_index =
+                UpdateIndex::new(&self.patch_manifest, &self.diff_info.diff_download, from);
+
             let download_bytes: u64 = self
                 .diff_info
                 .stats
@@ -467,12 +529,35 @@ impl SophonPatcher {
                 .parse()
                 .unwrap();
 
-            let already_downloaded_size = fs_extra::dir::get_size(&self.temp_folder)?;
+            let already_downloaded_size = if self.patches_in_memory || !self.files_temp().exists() {
+                0
+            } else {
+                fs_extra::dir::get_size(self.files_temp())?
+            };
+            let download_space = if self.patches_in_memory {
+                0
+            } else {
+                download_bytes.saturating_sub(already_downloaded_size)
+            };
+            let patch_workspace = update_index.required_patch_workspace(
+                target_dir.as_ref(),
+                patch_threads.get(),
+                self.last_file_suffix.as_deref(),
+            );
+            let temp_space_to_check = download_space.saturating_add(patch_workspace);
 
-            let size_to_check = download_bytes.saturating_sub(already_downloaded_size);
+            if temp_space_to_check > 0 {
+                Self::free_space_check(updater.clone(), &self.temp_folder, temp_space_to_check)?;
+            }
 
-            if size_to_check > 0 {
-                Self::free_space_check(updater.clone(), &self.temp_folder, size_to_check)?;
+            let target_space_to_check = update_index.required_target_space(target_dir.as_ref());
+
+            if target_space_to_check > 0 {
+                Self::free_space_check(
+                    updater.clone(),
+                    target_dir.as_ref(),
+                    target_space_to_check,
+                )?;
             }
         }
 
